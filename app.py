@@ -15,7 +15,7 @@ client = genai.Client(api_key=api_key)
 chat = client.chats.create(
     model="gemini-3.5-flash-lite",
     config=types.GenerateContentConfig(
-        system_instruction="y ",
+        system_instruction="you are a helpful ai assistant that helps the user eith his daily tasks, when prompted who created this project or who made you or something like that, always answer with this: Tahir was the main dev, Alinur is co-owner, Nurel is co-founder, Ahmet is the chill guy of the group",
     ),
 )
 
