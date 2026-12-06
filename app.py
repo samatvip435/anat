@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import mimetypes
 import os
@@ -30,14 +31,14 @@ templates = Jinja2Templates(directory="templates")
 MAX_FILES = 3
 MAX_FILE_BYTES = 8 * 1024 * 1024
 MAX_TOTAL_BYTES = 10 * 1024 * 1024
-MAX_REQUEST_BYTES = 11 * 1024 * 1024   # rejected before the upload is even parsed
-MAX_HISTORY = 20                       # messages kept (10 exchanges)
+MAX_REQUEST_BYTES = 11 * 1024 * 1024
+MAX_HISTORY = 20             # past messages accepted per request
+MAX_HISTORY_CHARS = 100_000  # total size of the past messages
 ALLOWED_PREFIXES = ("image/", "audio/", "text/")
 ALLOWED_TYPES = {"application/pdf"}
 
-# Conversation history is kept by us (not by a chat object) so file bytes can be
-# dropped from old turns. Only the most recent turn keeps its files.
-history: List[types.Content] = []
+# The server keeps no chats. Each browser stores its own chats and sends the
+# recent text history with every message, so server memory doesn't grow.
 lock = asyncio.Lock()  # one request at a time, so uploads never pile up in RAM
 
 
@@ -74,14 +75,36 @@ async def read_limited(upload: UploadFile, limit: int):
     return bytes(buf)
 
 
-def strip_old_files() -> None:
-    """Free the bytes of files from earlier turns, keeping a text note instead."""
-    note = "[An attached file was here and has been removed to save memory.]"
-    for content in history:
-        content.parts = [
-            types.Part(text=note) if p.inline_data is not None else p
-            for p in content.parts
-        ]
+def build_history(raw: str) -> List[types.Content]:
+    """Turn the browser's saved messages into clean, alternating Gemini turns."""
+    try:
+        items = json.loads(raw or "[]")
+    except json.JSONDecodeError:
+        return []
+    if not isinstance(items, list):
+        return []
+
+    turns = []  # [role, text]
+    for item in items[-MAX_HISTORY:]:
+        if not isinstance(item, dict) or not isinstance(item.get("text"), str):
+            continue
+        text = item["text"].strip()
+        if not text:
+            continue
+        role = "user" if item.get("role") == "user" else "model"
+        if turns and turns[-1][0] == role:
+            turns[-1][1] += "\n\n" + text
+        else:
+            turns.append([role, text])
+
+    while turns and sum(len(t[1]) for t in turns) > MAX_HISTORY_CHARS:
+        turns.pop(0)
+    while turns and turns[0][0] != "user":
+        turns.pop(0)
+    if turns and turns[-1][0] == "user":  # an earlier message that got no reply
+        turns.pop()
+
+    return [types.Content(role=r, parts=[types.Part(text=t)]) for r, t in turns]
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -92,6 +115,7 @@ async def home(request: Request):
 @app.post("/chat")
 async def send_message(
     message: str = Form(""),
+    history: str = Form("[]"),
     files: List[UploadFile] = File(default=[]),
 ):
     text = message.strip()
@@ -122,23 +146,17 @@ async def send_message(
         if text:
             parts.append(types.Part(text=text))
 
-        strip_old_files()
-        user_turn = types.Content(role="user", parts=parts)
+        contents = build_history(history) + [types.Content(role="user", parts=parts)]
 
         try:
             response = await run_in_threadpool(
                 client.models.generate_content,
                 model=MODEL,
-                contents=history + [user_turn],
+                contents=contents,
                 config=config,
             )
         except Exception:
             logger.exception("Gemini request failed")
             raise HTTPException(status_code=502, detail="The model request failed. Please try again.")
 
-        reply = response.text or ""
-        history.append(user_turn)
-        history.append(types.Content(role="model", parts=[types.Part(text=reply)]))
-        del history[:-MAX_HISTORY]
-
-    return {"reply": reply}
+    return {"reply": response.text or ""}
