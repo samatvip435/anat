@@ -1,46 +1,144 @@
+import asyncio
+import logging
+import mimetypes
 import os
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from typing import List
+
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from google import genai
 from google.genai import types
-from pydantic import BaseModel
+
+logger = logging.getLogger("tana")
 
 api_key = os.environ.get("GEMINI_API_KEY")
 if not api_key:
     raise RuntimeError("Set GEMINI_API_KEY in your environment first.")
 
+MODEL = "gemini-3.5-flash-lite"
 client = genai.Client(api_key=api_key)
-chat = client.chats.create(
-    model="gemini-3.5-flash-lite",
-    config=types.GenerateContentConfig(
-        system_instruction="you are a helpful ai assistant that helps the user eith his daily tasks, when prompted who created this project or who made you or something like that, always answer with this: Tahir was the main dev, Alinur is co-owner, Nurel is co-founder, Ahmet is the chill guy of the group",
-    ),
-)
+config = types.GenerateContentConfig(system_instruction="y ")
 
 app = FastAPI(title="TANA AI")
 app.mount("/static", StaticFiles(directory="static"), name="static")
 templates = Jinja2Templates(directory="templates")
 
+# ---- Memory-friendly limits (Render free plan has 512 MB of RAM) ----
+MAX_FILES = 3
+MAX_FILE_BYTES = 8 * 1024 * 1024
+MAX_TOTAL_BYTES = 10 * 1024 * 1024
+MAX_REQUEST_BYTES = 11 * 1024 * 1024   # rejected before the upload is even parsed
+MAX_HISTORY = 20                       # messages kept (10 exchanges)
+ALLOWED_PREFIXES = ("image/", "audio/", "text/")
+ALLOWED_TYPES = {"application/pdf"}
 
-class ChatRequest(BaseModel):
-    message: str
+# Conversation history is kept by us (not by a chat object) so file bytes can be
+# dropped from old turns. Only the most recent turn keeps its files.
+history: List[types.Content] = []
+lock = asyncio.Lock()  # one request at a time, so uploads never pile up in RAM
+
+
+@app.middleware("http")
+async def limit_upload_size(request: Request, call_next):
+    if request.method == "POST":
+        length = request.headers.get("content-length")
+        if length and length.isdigit() and int(length) > MAX_REQUEST_BYTES:
+            return JSONResponse(
+                {"detail": "Upload too large. Keep files under 10 MB in total."},
+                status_code=413,
+            )
+    return await call_next(request)
+
+
+def resolve_mime(upload: UploadFile) -> str:
+    mime = (upload.content_type or "").lower()
+    if not mime or mime == "application/octet-stream":
+        mime = mimetypes.guess_type(upload.filename or "")[0] or ""
+    return mime
+
+
+def is_allowed(mime: str) -> bool:
+    return mime in ALLOWED_TYPES or mime.startswith(ALLOWED_PREFIXES)
+
+
+async def read_limited(upload: UploadFile, limit: int):
+    """Read in 1 MB chunks and stop early if the file is over the limit."""
+    buf = bytearray()
+    while chunk := await upload.read(1024 * 1024):
+        buf.extend(chunk)
+        if len(buf) > limit:
+            return None
+    return bytes(buf)
+
+
+def strip_old_files() -> None:
+    """Free the bytes of files from earlier turns, keeping a text note instead."""
+    note = "[An attached file was here and has been removed to save memory.]"
+    for content in history:
+        content.parts = [
+            types.Part(text=note) if p.inline_data is not None else p
+            for p in content.parts
+        ]
 
 
 @app.get("/", response_class=HTMLResponse)
 async def home(request: Request):
-    return templates.TemplateResponse(
-        request=request,
-        name="index.html",
-    )
+    return templates.TemplateResponse(request=request, name="index.html")
 
 
 @app.post("/chat")
-async def send_message(payload: ChatRequest):
-    user_message = payload.message.strip()
-    if not user_message:
-        raise HTTPException(status_code=400, detail="Message cannot be empty.")
+async def send_message(
+    message: str = Form(""),
+    files: List[UploadFile] = File(default=[]),
+):
+    text = message.strip()
+    if not text and not files:
+        raise HTTPException(status_code=400, detail="Send a message or attach a file.")
+    if len(files) > MAX_FILES:
+        raise HTTPException(status_code=400, detail=f"You can attach up to {MAX_FILES} files.")
 
-    response = chat.send_message(user_message)
-    return {"reply": response.text}
+    async with lock:
+        parts = []
+        total = 0
+        for upload in files:
+            mime = resolve_mime(upload)
+            if not is_allowed(mime):
+                raise HTTPException(
+                    status_code=415,
+                    detail=f"'{upload.filename}' isn't supported. Use images, PDFs, audio or text files.",
+                )
+            data = await read_limited(upload, MAX_FILE_BYTES)
+            if data is None:
+                raise HTTPException(status_code=413, detail=f"'{upload.filename}' is over 8 MB.")
+            total += len(data)
+            if total > MAX_TOTAL_BYTES:
+                raise HTTPException(status_code=413, detail="Files are over 10 MB in total.")
+            parts.append(types.Part.from_bytes(data=data, mime_type=mime))
+            del data
+
+        if text:
+            parts.append(types.Part(text=text))
+
+        strip_old_files()
+        user_turn = types.Content(role="user", parts=parts)
+
+        try:
+            response = await run_in_threadpool(
+                client.models.generate_content,
+                model=MODEL,
+                contents=history + [user_turn],
+                config=config,
+            )
+        except Exception:
+            logger.exception("Gemini request failed")
+            raise HTTPException(status_code=502, detail="The model request failed. Please try again.")
+
+        reply = response.text or ""
+        history.append(user_turn)
+        history.append(types.Content(role="model", parts=[types.Part(text=reply)]))
+        del history[:-MAX_HISTORY]
+
+    return {"reply": reply}
