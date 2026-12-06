@@ -12,7 +12,7 @@
 | **Tahir** | Lead Developer | The main developer behind the architecture, backend, and core code |
 | **Nurel** | Co-Founder | Co-founder of Project TANA and vision contributor |
 | **Alinur** | Co-Owner | Co-owner of the project and strategic collaborator |
-| **Ahmet** | Support & Vibes | The chill guy who kept the team supported and motivated |
+| **Ahmet** | Web Tester | Tested the web interface, caught bugs, and ensured a smooth user experience |
 
 > [!NOTE]
 > **Special Thanks:** Of course, none of this would have been possible without our beloved **Gemini**, powering the intelligence behind TANA! ✨
